@@ -236,3 +236,57 @@ def test_cli_commands():
     p = sqlparse.parse('\\copy')[0]
     assert len(p.tokens) == 1
     assert p.tokens[0].ttype == T.Command
+
+
+@pytest.mark.parametrize('quote', ["'", '"'])
+def test_tokenize_unterminated_string_backslashes(quote):
+    # CVE-2023-30608: a quote followed by a long run of backslashes and no
+    # closing quote caused catastrophic backtracking (ReDoS) in the string
+    # literal regular expressions.
+    s = quote + '\\' * 5000
+    tokens = list(lexer.tokenize(s))
+    assert ''.join(value for _, value in tokens) == s
+    assert not any(ttype in T.String for ttype, _ in tokens)
+
+
+@pytest.mark.parametrize('quote', ["'", '"'])
+def test_parse_unterminated_string_backslashes(quote):
+    # CVE-2023-30608
+    s = 'SELECT ' + quote + '\\' * 1000 + ' FROM foo'
+    p = sqlparse.parse(s)[0]
+    assert str(p) == s
+    assert not any(t.ttype in T.String for t in p.flatten())
+
+
+def test_split_quote_backslash():
+    # input used by the upstream fix for CVE-2023-30608
+    stmts = sqlparse.parse("select '\'; select '\'';")
+    assert len(stmts) == 2
+
+
+@pytest.mark.parametrize('quote, ttype', [
+    ("'", T.String.Single),
+    ('"', T.String.Symbol),
+])
+def test_parse_string_ending_in_escaped_backslash(quote, ttype):
+    # A literal ending in an escaped backslash must not swallow its
+    # closing quote (andialbrecht/sqlparse#814).
+    literal = quote + '\\\\' + quote
+    p = sqlparse.parse('SELECT {0}, {0}'.format(literal))[0]
+    tokens = [t for t in p.flatten() if not t.is_whitespace]
+    assert [t.value for t in tokens] == ['SELECT', literal, ',', literal]
+    assert tokens[1].ttype is ttype
+    assert tokens[3].ttype is ttype
+
+
+@pytest.mark.parametrize('s, ttype', [
+    ("'it''s'", T.String.Single),
+    (r"'x\'y'", T.String.Single),
+    (r"'a\\b'", T.String.Single),
+    ('"it""s"', T.String.Symbol),
+    (r'"x\"y"', T.String.Symbol),
+    (r'"a\\b"', T.String.Symbol),
+])
+def test_tokenize_string_escapes(s, ttype):
+    tokens = list(lexer.tokenize(s))
+    assert tokens == [(ttype, s)]
